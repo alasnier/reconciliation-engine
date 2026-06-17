@@ -1,0 +1,939 @@
+.env
+
+BINARY CONTENT (nom de fichier sensible non affiché)
+
+.gitignore
+
+credentials.json
+extensions.json
+private.key
+.env
+private_prod.key
+
+====================================================================================================
+
+auth_prod.py
+
+import time
+import webbrowser
+from urllib.parse import parse_qs, urlparse
+
+import jwt
+import requests
+
+# --- CONFIGURATION PRODUCTION ---
+APP_ID = "34a1b252-4857-4926-b970-ad6df23457b9"
+PRIVATE_KEY_PATH = "private_prod.key"
+REDIRECT_URI = "https://localhost:8000/callback"
+
+print("Quelle banque veux-tu authentifier ?")
+print("1. Fortuneo")
+print("2. Crédit Agricole de Paris et d'Ile de France")
+choix = input("Choix (1 ou 2) : ")
+
+if choix == "1":
+    ASPSP = {"name": "Fortuneo", "country": "FR"}
+elif choix == "2":
+    ASPSP = {"name": "Crédit Agricole de Paris et d'Ile de France", "country": "FR"}
+else:
+    print("Choix invalide.")
+    exit()
+
+
+def generate_jwt():
+    with open(PRIVATE_KEY_PATH, "r") as f:
+        private_key = f.read()
+    payload = {"iss": "enablebanking.com", "aud": "api.enablebanking.com", "iat": int(time.time()), "exp": int(time.time()) + 3600}
+    return jwt.encode(payload, private_key, algorithm="RS256", headers={"kid": APP_ID})
+
+
+token = generate_jwt()
+headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+print("\n[1/3] Génération du lien de connexion bancaire...")
+valid_until = int(time.time()) + (90 * 24 * 3600)
+payload_auth = {"access": {"valid_until": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(valid_until))}, "aspsp": ASPSP, "state": "DM_PROD_90", "redirect_url": REDIRECT_URI}
+
+auth_response = requests.post("https://api.enablebanking.com/auth", headers=headers, json=payload_auth)
+auth_url = auth_response.json().get("url")
+
+print("\n" + "=" * 60)
+print(f" ACTION REQUISE : CONNEXION {ASPSP['name'].upper()}")
+print("=" * 60)
+print("1. Le navigateur va s'ouvrir.")
+print("2. Connecte-toi et valide avec ton téléphone.")
+print("3. À la fin, le navigateur affichera une erreur 'Site inaccessible'. C'est NORMAL.")
+print("4. Copie l'URL complète dans la barre d'adresse et colle-la ci-dessous.")
+print("=" * 60 + "\n")
+
+time.sleep(2)
+webbrowser.open(auth_url)
+
+url_retour = input("Colle l'URL complète ici : ")
+
+try:
+    parsed_url = urlparse(url_retour)
+    auth_code = parse_qs(parsed_url.query)["code"][0]
+    print(f"\n[2/3] Code intercepté avec succès : {auth_code[:8]}...")
+except Exception:
+    print("[ERREUR] L'URL collée ne contient pas de code valide. Recommence.")
+    exit()
+
+print("[3/3] Création de la session et extraction de l'Account ID...")
+session_payload = {"code": auth_code}
+session_response = requests.post("https://api.enablebanking.com/sessions", headers=headers, json=session_payload)
+
+if session_response.status_code == 200:
+    data = session_response.json()
+    session_id = data.get("session_id")
+    comptes = data.get("accounts", [])
+
+    print(f"\n[SUCCES ABSOLU] Connexion établie pour {ASPSP['name']} !")
+    print("\n--- COPIE CES VARIABLES DANS TON FICHIER .env ---")
+    prefix = "FORTUNEO" if choix == "1" else "CA"
+    print(f"{prefix}_SESSION_ID={session_id}")
+    for c in comptes:
+        print(f"{prefix}_ACCOUNT_ID={c.get('uid')}  # IBAN: {c.get('account_id', {}).get('iban', 'Inconnu')}")
+    print("-------------------------------------------------")
+else:
+    print(f"\n[ERREUR HTTP {session_response.status_code}] Échec.")
+    print(session_response.text)
+
+
+====================================================================================================
+
+CA20260617_111304.csv
+
+BINARY CONTENT (extension non listée, impossible de décoder en texte)
+
+capteur_banque_prod.py
+
+import json
+import os
+import re
+import sys
+import time
+from datetime import datetime, timedelta
+
+import jwt
+import requests
+from dotenv import load_dotenv
+
+# --- CHARGEMENT DE LA SOURCE DE VÉRITÉ CLIENTS ---
+try:
+    with open("clients.json", "r", encoding="utf-8") as f:
+        CLIENT_DB = json.load(f)
+except FileNotFoundError:
+    print("[ERREUR FATALE] Le registre clients.json est introuvable.", file=sys.stderr)
+    exit(1)
+
+load_dotenv()
+APP_ID = "34a1b252-4857-4926-b970-ad6df23457b9"
+PRIVATE_KEY_PATH = "private_prod.key"
+
+FORTUNEO_ACC_ID = os.getenv("FORTUNEO_ACCOUNT_ID")
+CA_ACC_ID = os.getenv("CA_ACCOUNT_ID")
+
+
+def generate_jwt():
+    try:
+        with open(PRIVATE_KEY_PATH, "r") as f:
+            private_key = f.read()
+    except FileNotFoundError:
+        print(f"[ERREUR FATALE] Clé {PRIVATE_KEY_PATH} introuvable.", file=sys.stderr)
+        exit(1)
+
+    payload = {"iss": "enablebanking.com", "aud": "api.enablebanking.com", "iat": int(time.time()), "exp": int(time.time()) + 3600}
+    return jwt.encode(payload, private_key, algorithm="RS256", headers={"kid": APP_ID})
+
+
+def fetch_transactions(account_id, bank_name):
+    if not account_id:
+        print(f"[AVERTISSEMENT] Aucun Account ID trouvé pour {bank_name}. Ignoré.", file=sys.stderr)
+        return []
+
+    token = generate_jwt()
+    date_initiale = "2026-01-01"
+    url = f"https://api.enablebanking.com/accounts/{account_id}/transactions?date_from={date_initiale}"
+    headers = {"Authorization": f"Bearer {token}"}
+
+    print(f"[INFO] Aspiration des flux {bank_name} depuis {date_initiale}...", file=sys.stderr)
+    response = requests.get(url, headers=headers)
+
+    if response.status_code == 200:
+        data = response.json()
+        transactions = data.get("transactions", [])
+        return transactions if isinstance(transactions, list) else transactions.get("booked", [])
+
+    # Auto-Cicatrisation DSP2
+    elif response.status_code == 422 and "WRONG_TRANSACTIONS_PERIOD" in response.text:
+        safe_date = (datetime.now() - timedelta(days=89)).strftime("%Y-%m-%d")
+        print(f"[AVERTISSEMENT] Limite DSP2 atteinte pour {bank_name}. Repli automatique sur {safe_date}...", file=sys.stderr)
+
+        url_fallback = f"https://api.enablebanking.com/accounts/{account_id}/transactions?date_from={safe_date}"
+        resp_fallback = requests.get(url_fallback, headers=headers)
+
+        if resp_fallback.status_code == 200:
+            data = resp_fallback.json()
+            transactions = data.get("transactions", [])
+            return transactions if isinstance(transactions, list) else transactions.get("booked", [])
+        else:
+            print(f"[ERREUR HTTP {resp_fallback.status_code}] Échec fatal au repli pour {bank_name}.", file=sys.stderr)
+            return []
+    else:
+        print(f"[ERREUR HTTP {response.status_code}] Échec pour {bank_name}.", file=sys.stderr)
+        print(response.text, file=sys.stderr)
+        return []
+
+
+def process_pipeline():
+    duckdb_payload = []
+    all_transactions = fetch_transactions(FORTUNEO_ACC_ID, "Fortuneo") + fetch_transactions(CA_ACC_ID, "Crédit Agricole")
+
+    for tx in all_transactions:
+        indicator = tx.get("credit_debit_indicator", "")
+        amount_info = tx.get("transaction_amount", {})
+        amount_val = float(amount_info.get("amount", 0))
+
+        # Filtre de sécurité stricte
+        if indicator != "CRDT" or amount_val <= 0:
+            continue
+
+        remittance = tx.get("remittance_information", [])
+        libelle_brut = " ".join(remittance) if isinstance(remittance, list) else str(remittance)
+
+        client_info = None
+        for raccourci, data in CLIENT_DB.items():
+            if raccourci in libelle_brut.upper() or (tx.get("debtor") and raccourci in str(tx.get("debtor")).upper()):
+                client_info = data
+                break
+
+        invoice_match = re.search(r"(?:FACT-|fact |)(\d{6}-\d{1,2}|\d{4}-\d{1,2})", libelle_brut, re.IGNORECASE)
+        invoice_id_deduit = f"FACT-{invoice_match.group(1)}" if invoice_match else None
+
+        if not invoice_id_deduit and not client_info:
+            continue
+
+        if not client_info:
+            client_info = {"siret": "SIRET_INCONNU"}
+
+        payload = {
+            "transaction_id": tx.get("entry_reference") or tx.get("transaction_id"),
+            "date_paiement": tx.get("value_date") or tx.get("booking_date"),
+            "montant_recu": amount_val,
+            "devise": amount_info.get("currency", "EUR"),
+            "libelle_brut": libelle_brut,
+            "siret_deduit": client_info["siret"],
+            "invoice_id_deduit": invoice_id_deduit,
+            "status_paiement": "Payé",
+        }
+        duckdb_payload.append(payload)
+
+    return duckdb_payload
+
+
+if __name__ == "__main__":
+    clean_data = process_pipeline()
+    print(json.dumps(clean_data, indent=4, ensure_ascii=False))
+
+
+====================================================================================================
+
+clients.json
+
+{
+    "BAXTER FACTORY": {
+        "nom_officiel": "Baxter Factory",
+        "siret": "88783534600016"
+    },
+    "BAXTER": {
+        "nom_officiel": "Baxter Factory",
+        "siret": "88783534600016"
+    },
+    "FABIEN FZ": {
+        "nom_officiel": "Fabien FZ",
+        "siret": "98765432100012"
+    },
+    "FABIEN": {
+        "nom_officiel": "Fabien FZ",
+        "siret": "98765432100012"
+    },
+    "DEMAT PLUS": {
+        "nom_officiel": "Demat Plus",
+        "siret": "SIRET_A_COMPLETER"
+    }
+}
+
+====================================================================================================
+
+credentials.json
+
+BINARY CONTENT (nom de fichier sensible non affiché)
+
+extract_gsheet_prod.py
+
+import json
+import sys
+
+from google.oauth2 import service_account
+from googleapiclient.discovery import build
+
+SCOPES = ["https://www.googleapis.com/auth/spreadsheets.readonly"]
+SERVICE_ACCOUNT_FILE = "credentials.json"
+SPREADSHEET_ID = "1mZ2fZsEdY4DWn9EOd4qnB4JvmQs71EqoaUiTHkxp38g"
+SHEET_RANGE = "Feuille 1!A:L"  # Ajuste le nom de l'onglet si nécessaire
+
+
+def fetch_gsheet_data():
+    creds = service_account.Credentials.from_service_account_file(SERVICE_ACCOUNT_FILE, scopes=SCOPES)
+    service = build("sheets", "v4", credentials=creds)
+
+    try:
+        result = service.spreadsheets().values().get(spreadsheetId=SPREADSHEET_ID, range=SHEET_RANGE).execute()
+        rows = result.get("values", [])
+    except Exception as e:
+        print(f"[ERREUR FATALE] Impossible de lire le GSheet : {e}", file=sys.stderr)
+        exit(1)
+
+    if not rows:
+        return []
+
+    headers = rows[0]
+    duckdb_payload = []
+
+    for row in rows[1:]:
+        # Protection contre les lignes incomplètes
+        row_data = row + [""] * (len(headers) - len(row))
+
+        # On ne garde que les factures dont l'event_id existe
+        if not row_data[0]:
+            continue
+
+        payload = {
+            "event_id": row_data[0],
+            "client": row_data[1],
+            "siret": row_data[2],
+            "date_intervention": row_data[3],
+            "duree_minutes": int(row_data[4]) if row_data[4].isdigit() else 0,
+            "montant_ht": float(row_data[5].replace(",", ".")) if row_data[5] else 0.0,
+            "invoice_id": row_data[6] if row_data[6] else None,
+            "status_facturation": row_data[7] if row_data[7] else None,
+            "status_paiement": row_data[8],
+            "date_paiement": row_data[9] if row_data[9] else None,
+            "verification_requise": row_data[11] == "TRUE",
+        }
+        duckdb_payload.append(payload)
+
+    return duckdb_payload
+
+
+if __name__ == "__main__":
+    clean_data = fetch_gsheet_data()
+    print(json.dumps(clean_data, indent=4, ensure_ascii=False))
+
+
+====================================================================================================
+
+gcal_production.json
+
+[
+    {
+        "event_id": "3ph1vnhuls3hc93l2bc6i9ulhh",
+        "client": "Baxter Factory",
+        "siret": "88783534600016",
+        "date_intervention": "2025-10-20",
+        "duree_minutes": 120,
+        "montant_ht": 142.86,
+        "invoice_id": null,
+        "status_facturation": null,
+        "status_paiement": "En attente",
+        "date_paiement": null,
+        "verification_requise": false
+    },
+    {
+        "event_id": "52nreup3433ptkt1d7eralo6st",
+        "client": "Baxter Factory",
+        "siret": "88783534600016",
+        "date_intervention": "2025-10-21",
+        "duree_minutes": 120,
+        "montant_ht": 142.86,
+        "invoice_id": null,
+        "status_facturation": null,
+        "status_paiement": "En attente",
+        "date_paiement": null,
+        "verification_requise": false
+    },
+    {
+        "event_id": "0100phtmrp1dhci6ed82srn071",
+        "client": "Baxter Factory",
+        "siret": "88783534600016",
+        "date_intervention": "2025-10-25",
+        "duree_minutes": 90,
+        "montant_ht": 107.14,
+        "invoice_id": null,
+        "status_facturation": null,
+        "status_paiement": "En attente",
+        "date_paiement": null,
+        "verification_requise": false
+    },
+    {
+        "event_id": "7gr3672kjd6vgsd4trq4n4sauu",
+        "client": "Baxter Factory",
+        "siret": "88783534600016",
+        "date_intervention": "2025-10-26",
+        "duree_minutes": 90,
+        "montant_ht": 107.14,
+        "invoice_id": null,
+        "status_facturation": null,
+        "status_paiement": "En attente",
+        "date_paiement": null,
+        "verification_requise": false
+    },
+    {
+        "event_id": "1svn4r4bmr99l97bq1fv87bsc1",
+        "client": "Baxter Factory",
+        "siret": "88783534600016",
+        "date_intervention": "2025-10-28",
+        "duree_minutes": 150,
+        "montant_ht": 178.57,
+        "invoice_id": null,
+        "status_facturation": null,
+        "status_paiement": "En attente",
+        "date_paiement": null,
+        "verification_requise": false
+    },
+    {
+        "event_id": "2fkndu2m8sh8g9h2s1rl8clumv",
+        "client": "Baxter Factory",
+        "siret": "88783534600016",
+        "date_intervention": "2025-10-31",
+        "duree_minutes": 90,
+        "montant_ht": 107.14,
+        "invoice_id": null,
+        "status_facturation": null,
+        "status_paiement": "En attente",
+        "date_paiement": null,
+        "verification_requise": false
+    },
+    {
+        "event_id": "1odb7d73po9ri3gcipsiaj93rl",
+        "client": "Baxter Factory",
+        "siret": "88783534600016",
+        "date_intervention": "2025-10-31",
+        "duree_minutes": 120,
+        "montant_ht": 142.86,
+        "invoice_id": null,
+        "status_facturation": null,
+        "status_paiement": "En attente",
+        "date_paiement": null,
+        "verification_requise": false
+    },
+    {
+        "event_id": "2qqoia2muafv3dhceh870hgq5s",
+        "client": "Baxter Factory",
+        "siret": "88783534600016",
+        "date_intervention": "2025-11-01",
+        "duree_minutes": 120,
+        "montant_ht": 142.86,
+        "invoice_id": null,
+        "status_facturation": null,
+        "status_paiement": "En attente",
+        "date_paiement": null,
+        "verification_requise": false
+    },
+    {
+        "event_id": "_6gpk6ghj6oo48ba36533ab9k6h2k4ba26p13gb9j8gp38e1n6gr36hi26c",
+        "client": "Baxter Factory",
+        "siret": "88783534600016",
+        "date_intervention": "2025-11-12",
+        "duree_minutes": 120,
+        "montant_ht": 142.86,
+        "invoice_id": null,
+        "status_facturation": null,
+        "status_paiement": "En attente",
+        "date_paiement": null,
+        "verification_requise": false
+    },
+    {
+        "event_id": "1gm8nu5jivc3da6hu2ogecp683",
+        "client": "Baxter Factory",
+        "siret": "88783534600016",
+        "date_intervention": "2025-12-05",
+        "duree_minutes": 60,
+        "montant_ht": 71.43,
+        "invoice_id": null,
+        "status_facturation": null,
+        "status_paiement": "En attente",
+        "date_paiement": null,
+        "verification_requise": false
+    },
+    {
+        "event_id": "3m65sjgpus1eu0kn38f85af0d5",
+        "client": "Baxter Factory",
+        "siret": "88783534600016",
+        "date_intervention": "2025-12-10",
+        "duree_minutes": 120,
+        "montant_ht": 142.86,
+        "invoice_id": null,
+        "status_facturation": null,
+        "status_paiement": "En attente",
+        "date_paiement": null,
+        "verification_requise": false
+    },
+    {
+        "event_id": "1pj4inekp7om25se6265otfuip",
+        "client": "Baxter Factory",
+        "siret": "88783534600016",
+        "date_intervention": "2025-12-10",
+        "duree_minutes": 60,
+        "montant_ht": 71.43,
+        "invoice_id": null,
+        "status_facturation": null,
+        "status_paiement": "En attente",
+        "date_paiement": null,
+        "verification_requise": false
+    },
+    {
+        "event_id": "64tqpmq5vbf8leonueel5c0tc6",
+        "client": "Baxter Factory",
+        "siret": "88783534600016",
+        "date_intervention": "2025-12-12",
+        "duree_minutes": 120,
+        "montant_ht": 142.86,
+        "invoice_id": null,
+        "status_facturation": null,
+        "status_paiement": "En attente",
+        "date_paiement": null,
+        "verification_requise": false
+    },
+    {
+        "event_id": "3esq1ql3cpegg0h3lj9l0hp9ht",
+        "client": "Baxter Factory",
+        "siret": "88783534600016",
+        "date_intervention": "2025-12-17",
+        "duree_minutes": 120,
+        "montant_ht": 142.86,
+        "invoice_id": null,
+        "status_facturation": null,
+        "status_paiement": "En attente",
+        "date_paiement": null,
+        "verification_requise": false
+    },
+    {
+        "event_id": "04ji8mnmsvtl8v0r6oola7v06j",
+        "client": "Baxter Factory",
+        "siret": "88783534600016",
+        "date_intervention": "2025-12-17",
+        "duree_minutes": 90,
+        "montant_ht": 107.14,
+        "invoice_id": null,
+        "status_facturation": null,
+        "status_paiement": "En attente",
+        "date_paiement": null,
+        "verification_requise": false
+    },
+    {
+        "event_id": "26127loog4m4hpuoe440mnqj2n",
+        "client": "Baxter Factory",
+        "siret": "88783534600016",
+        "date_intervention": "2025-12-18",
+        "duree_minutes": 120,
+        "montant_ht": 142.86,
+        "invoice_id": null,
+        "status_facturation": null,
+        "status_paiement": "En attente",
+        "date_paiement": null,
+        "verification_requise": false
+    },
+    {
+        "event_id": "4iobju3k1ekh7b86lpq21jqqkk",
+        "client": "Baxter Factory",
+        "siret": "88783534600016",
+        "date_intervention": "2025-12-19",
+        "duree_minutes": 120,
+        "montant_ht": 142.86,
+        "invoice_id": null,
+        "status_facturation": null,
+        "status_paiement": "En attente",
+        "date_paiement": null,
+        "verification_requise": false
+    },
+    {
+        "event_id": "76u0apf3jte7nge766io2n32sg",
+        "client": "Baxter Factory",
+        "siret": "88783534600016",
+        "date_intervention": "2025-12-20",
+        "duree_minutes": 60,
+        "montant_ht": 71.43,
+        "invoice_id": null,
+        "status_facturation": null,
+        "status_paiement": "En attente",
+        "date_paiement": null,
+        "verification_requise": false
+    },
+    {
+        "event_id": "5sf0l29cam0uibebbcjiugd38q",
+        "client": "Baxter Factory",
+        "siret": "88783534600016",
+        "date_intervention": "2025-12-22",
+        "duree_minutes": 120,
+        "montant_ht": 142.86,
+        "invoice_id": null,
+        "status_facturation": null,
+        "status_paiement": "En attente",
+        "date_paiement": null,
+        "verification_requise": false
+    },
+    {
+        "event_id": "5keqeot2qt821561oqau1u3i24",
+        "client": "Baxter Factory",
+        "siret": "88783534600016",
+        "date_intervention": "2025-12-22",
+        "duree_minutes": 60,
+        "montant_ht": 71.43,
+        "invoice_id": null,
+        "status_facturation": null,
+        "status_paiement": "En attente",
+        "date_paiement": null,
+        "verification_requise": false
+    },
+    {
+        "event_id": "0p5pgtmce209a2m21sok31r12h",
+        "client": "Baxter Factory",
+        "siret": "88783534600016",
+        "date_intervention": "2025-12-23",
+        "duree_minutes": 60,
+        "montant_ht": 71.43,
+        "invoice_id": null,
+        "status_facturation": null,
+        "status_paiement": "En attente",
+        "date_paiement": null,
+        "verification_requise": false
+    },
+    {
+        "event_id": "7nkakm235o1drldq8vkbeng4mf",
+        "client": "Baxter Factory",
+        "siret": "88783534600016",
+        "date_intervention": "2026-01-13",
+        "duree_minutes": 90,
+        "montant_ht": 107.14,
+        "invoice_id": null,
+        "status_facturation": null,
+        "status_paiement": "En attente",
+        "date_paiement": null,
+        "verification_requise": false
+    },
+    {
+        "event_id": "3orcfd1nld8iq9ufv585cpqfqc",
+        "client": "Baxter Factory",
+        "siret": "88783534600016",
+        "date_intervention": "2026-01-13",
+        "duree_minutes": 90,
+        "montant_ht": 107.14,
+        "invoice_id": null,
+        "status_facturation": null,
+        "status_paiement": "En attente",
+        "date_paiement": null,
+        "verification_requise": false
+    },
+    {
+        "event_id": "1rh8tftbf0vvv5r8vqanr8uboj",
+        "client": "Baxter Factory",
+        "siret": "88783534600016",
+        "date_intervention": "2026-01-14",
+        "duree_minutes": 120,
+        "montant_ht": 142.86,
+        "invoice_id": null,
+        "status_facturation": null,
+        "status_paiement": "En attente",
+        "date_paiement": null,
+        "verification_requise": false
+    },
+    {
+        "event_id": "5jv1dfa5urvdt0blafr2b6qbee",
+        "client": "Baxter Factory",
+        "siret": "88783534600016",
+        "date_intervention": "2026-01-16",
+        "duree_minutes": 150,
+        "montant_ht": 178.57,
+        "invoice_id": null,
+        "status_facturation": null,
+        "status_paiement": "En attente",
+        "date_paiement": null,
+        "verification_requise": false
+    },
+    {
+        "event_id": "6vksj7lnt9pe1k4djfsat01d37",
+        "client": "Baxter Factory",
+        "siret": "88783534600016",
+        "date_intervention": "2026-01-27",
+        "duree_minutes": 180,
+        "montant_ht": 214.29,
+        "invoice_id": null,
+        "status_facturation": null,
+        "status_paiement": "En attente",
+        "date_paiement": null,
+        "verification_requise": false
+    },
+    {
+        "event_id": "2gcrdscofvk6rgq3oum1sa9c9t",
+        "client": "Baxter Factory",
+        "siret": "88783534600016",
+        "date_intervention": "2026-01-27",
+        "duree_minutes": 120,
+        "montant_ht": 142.86,
+        "invoice_id": null,
+        "status_facturation": null,
+        "status_paiement": "En attente",
+        "date_paiement": null,
+        "verification_requise": false
+    },
+    {
+        "event_id": "19cs57f33qv67g8us1cf8fd7dt",
+        "client": "Baxter Factory",
+        "siret": "88783534600016",
+        "date_intervention": "2026-01-28",
+        "duree_minutes": 150,
+        "montant_ht": 178.57,
+        "invoice_id": null,
+        "status_facturation": null,
+        "status_paiement": "En attente",
+        "date_paiement": null,
+        "verification_requise": false
+    },
+    {
+        "event_id": "1g7bnnmvg8425fbep7s0pq9di7",
+        "client": "Baxter Factory",
+        "siret": "88783534600016",
+        "date_intervention": "2026-01-28",
+        "duree_minutes": 120,
+        "montant_ht": 142.86,
+        "invoice_id": null,
+        "status_facturation": null,
+        "status_paiement": "En attente",
+        "date_paiement": null,
+        "verification_requise": false
+    },
+    {
+        "event_id": "3g33gtmij84rkfmgc552338i5e",
+        "client": "Baxter Factory",
+        "siret": "88783534600016",
+        "date_intervention": "2026-01-30",
+        "duree_minutes": 150,
+        "montant_ht": 178.57,
+        "invoice_id": null,
+        "status_facturation": null,
+        "status_paiement": "En attente",
+        "date_paiement": null,
+        "verification_requise": false
+    },
+    {
+        "event_id": "3ioo237aska228ioul0uais5l5",
+        "client": "Baxter Factory",
+        "siret": "88783534600016",
+        "date_intervention": "2026-03-24",
+        "duree_minutes": 90,
+        "montant_ht": 107.14,
+        "invoice_id": null,
+        "status_facturation": null,
+        "status_paiement": "En attente",
+        "date_paiement": null,
+        "verification_requise": false
+    },
+    {
+        "event_id": "23k7enenk346dkn2vrga6pq94k",
+        "client": "Baxter Factory",
+        "siret": "88783534600016",
+        "date_intervention": "2026-04-09",
+        "duree_minutes": 120,
+        "montant_ht": 142.86,
+        "invoice_id": null,
+        "status_facturation": null,
+        "status_paiement": "En attente",
+        "date_paiement": null,
+        "verification_requise": false
+    },
+    {
+        "event_id": "3qpimhemni5tvp9p7cfktudgtf",
+        "client": "Baxter Factory",
+        "siret": "88783534600016",
+        "date_intervention": "2026-04-10",
+        "duree_minutes": 120,
+        "montant_ht": 142.86,
+        "invoice_id": null,
+        "status_facturation": null,
+        "status_paiement": "En attente",
+        "date_paiement": null,
+        "verification_requise": false
+    }
+]
+
+
+====================================================================================================
+
+HistoriqueOperations_fortuneo_du_01_09_2025_au_17_06_2026.csv
+
+BINARY CONTENT (extension non listée, impossible de décoder en texte)
+
+mes_scripts.txt
+
+
+
+====================================================================================================
+
+private_prod.key
+
+-----BEGIN PRIVATE KEY-----
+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
+ppd7+PY7hrXcodZrcUxoDStn6CQUFn8=
+-----END PRIVATE KEY-----
+
+README.md
+
+# reconciliation-engine
+
+====================================================================================================
+
+sync_gcal_gsheet.py
+
+import json
+import sys
+from datetime import datetime
+
+from google.oauth2 import service_account
+from googleapiclient.discovery import build
+
+# --- CHARGEMENT DE LA SOURCE DE VÉRITÉ CLIENTS ---
+try:
+    with open("clients.json", "r", encoding="utf-8") as f:
+        CLIENT_DB = json.load(f)
+except FileNotFoundError:
+    print("[ERREUR FATALE] Le registre clients.json est introuvable.", file=sys.stderr)
+    exit(1)
+
+SCOPES = ["https://www.googleapis.com/auth/calendar.readonly", "https://www.googleapis.com/auth/spreadsheets"]
+SERVICE_ACCOUNT_FILE = "credentials.json"
+CALENDAR_ID = "952e40170bed6dda5f85ccd27ce9ac458533fc98e02cf39de2359d66d836cf6c@group.calendar.google.com"
+SPREADSHEET_ID = "1mZ2fZsEdY4DWn9EOd4qnB4JvmQs71EqoaUiTHkxp38g"
+SHEET_RANGE = "Feuille 1!A:L"  # Ajuste le nom de l'onglet si nécessaire
+
+
+def get_services():
+    creds = service_account.Credentials.from_service_account_file(SERVICE_ACCOUNT_FILE, scopes=SCOPES)
+    return build("calendar", "v3", credentials=creds), build("sheets", "v4", credentials=creds)
+
+
+def fetch_existing_event_ids(sheet_service):
+    try:
+        result = sheet_service.spreadsheets().values().get(spreadsheetId=SPREADSHEET_ID, range=SHEET_RANGE).execute()
+        rows = result.get("values", [])
+        # On suppose que event_id est dans la colonne A (index 0)
+        return {row[0] for row in rows if row}
+    except Exception as e:
+        print(f"[ERREUR] Impossible de lire le GSheet : {e}", file=sys.stderr)
+        return set()
+
+
+def sync_calendar_to_sheet():
+    calendar_service, sheet_service = get_services()
+    existing_ids = fetch_existing_event_ids(sheet_service)
+
+    debut_annee = "2025-10-01T00:00:00Z"
+    events_result = calendar_service.events().list(calendarId=CALENDAR_ID, timeMin=debut_annee, singleEvents=True, orderBy="startTime").execute()
+    events = events_result.get("items", [])
+
+    new_rows = []
+
+    for event in events:
+        event_id = event["id"]
+        if event_id in existing_ids:
+            continue  # Déjà présent dans le registre
+
+        summary = event.get("summary", "")
+        start_str = event.get("start", {}).get("dateTime")
+        end_str = event.get("end", {}).get("dateTime")
+
+        if not start_str or not end_str:
+            continue
+
+        parts = [p.strip() for p in summary.split("|")]
+        if len(parts) < 2:
+            print(f"[REJET] Syntaxe invalide GCal : {summary}", file=sys.stderr)
+            continue
+
+        client_name = parts[0]
+        start_dt = datetime.fromisoformat(start_str.replace("Z", "+00:00"))
+        end_dt = datetime.fromisoformat(end_str.replace("Z", "+00:00"))
+        duree_minutes = int((end_dt - start_dt).total_seconds() / 60)
+        date_intervention = start_dt.strftime("%Y-%m-%d")
+
+        client_data = CLIENT_DB.get(client_name, {"nom_officiel": client_name + " (INCONNU)", "siret": "SIRET_INCONNU"})
+        montant_ht = round((duree_minutes / 60) * (500 / 7), 2)
+        verification_requise = "FALSE" if client_data["siret"] != "SIRET_INCONNU" else "TRUE"
+
+        # Ligne formatée pour GSheet (Ordre de tes colonnes)
+        new_row = [event_id, client_data["nom_officiel"], client_data["siret"], date_intervention, duree_minutes, montant_ht, "", "", "En attente", "", "", verification_requise]
+        new_rows.append(new_row)
+
+    if new_rows:
+        body = {"values": new_rows}
+        sheet_service.spreadsheets().values().append(spreadsheetId=SPREADSHEET_ID, range=SHEET_RANGE, valueInputOption="USER_ENTERED", body=body).execute()
+        print(f"[SUCCES] {len(new_rows)} nouvelles interventions ajoutées au GSheet.", file=sys.stderr)
+    else:
+        print("[INFO] Aucun nouvel événement à synchroniser.", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    sync_calendar_to_sheet()
+
+
+====================================================================================================
+

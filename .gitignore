@@ -1,3 +1,5 @@
 credentials.json
 extensions.json
 private.key
+.env
+private_prod.key
